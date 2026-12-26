@@ -17,6 +17,7 @@ import pty
 import re
 import shutil
 import signal
+import socket
 import struct
 import subprocess
 import sys
@@ -287,6 +288,198 @@ def _viewer_alive():
             capture_output=True, timeout=10).returncode == 0
     except Exception:
         return False
+
+
+# --- wire sniff: QGW1 result frames -> logs/t7.log -------------------------
+# A passive AF_PACKET tap on outbound traffic. Frame = 'QGW1' + u16le ver
+# + u16le type + u32le payload_len + payload. Type 7 (machine->cluster)
+# carries the machine's reported candidates: job id, status, the
+# dealt-parent key/anchor/seed, and one '<nonce> <shift> <error>' line
+# per candidate. Each frame lands as a JSON line in logs/t7.log so the
+# normal log-archive path ships it home -- ground truth for what the rig
+# actually reported, independent of miner stdout.
+
+_ETH_P_ALL = 0x0003
+_QGW1 = b"QGW1"
+_T7_MAX_FRAME = 1 << 20
+_T7_PENDING_MAX = 16384      # scan budget to find first magic mid-stream
+_T7_CONN_IDLE = 900          # drop conns silent this long
+
+
+def _ip_public(s):
+    """False for RFC1918/loopback/linklocal/CGNAT (meshnet rides 100.x)."""
+    try:
+        a, b = (int(x) for x in s.split(".")[:2])
+    except (ValueError, IndexError):
+        return False
+    if a == 10 or a == 127 or a == 192 and b == 168 or a == 169 and b == 254:
+        return False
+    if a == 172 and 16 <= b <= 31 or a == 100 and 64 <= b <= 127:
+        return False
+    return True
+
+
+def _t7_parse_result(payload):
+    """type-7 payload -> event dict (candidate rows in 'c'), or None."""
+    i = payload.find(b"status ")
+    if i < 0 or i > 64:
+        return None
+    try:
+        job = int.from_bytes(payload[0:4], "little")
+    except Exception:
+        return None
+    ev = {"job": job, "c": []}
+    for ln in payload[i:].decode("ascii", "replace").split("\n"):
+        p = ln.split()
+        if not p:
+            continue
+        if ln.startswith("status "):
+            ev["status"] = p[1]
+        elif ln.startswith("# idx "):
+            for j, k in enumerate(p[1:], 1):
+                if k in ("idx", "key", "anchor", "seed") \
+                        and j + 1 < len(p):
+                    ev[k] = p[j + 1]
+        elif not ln.startswith("#") and len(p) == 3 and len(p[0]) == 64:
+            try:
+                ev["c"].append([p[0], int(p[1]), int(p[2])])
+            except ValueError:
+                pass
+    return ev
+
+
+def _t7_drain(c, emit):
+    """Pop complete QGW1 frames off a conn's byte buffer."""
+    buf = c["buf"]
+    while True:
+        i = buf.find(_QGW1)
+        if i < 0:
+            del buf[:max(0, len(buf) - 3)]   # keep a possible split magic
+            return
+        if i:
+            del buf[:i]
+        if len(buf) < 12:
+            return
+        ln = int.from_bytes(buf[8:12], "little")
+        if ln > _T7_MAX_FRAME:
+            del buf[:4]                       # resync past false magic
+            continue
+        if len(buf) < 12 + ln:
+            return                            # frame still arriving
+        typ = int.from_bytes(buf[6:8], "little")
+        payload = bytes(buf[12:12 + ln])
+        del buf[:12 + ln]
+        if typ == 7:
+            ev = _t7_parse_result(payload)
+            if ev is not None:
+                ev["link"] = c.get("link")
+                emit(ev)
+
+
+def _t7_packet(pkt, conns, now, emit):
+    """Feed one captured packet into the stream reassembler."""
+    if len(pkt) < 14:
+        return
+    et = int.from_bytes(pkt[12:14], "big")
+    off = 14
+    if et == 0x8100:                            # VLAN tag
+        et = int.from_bytes(pkt[16:18], "big")
+        off = 18
+    if et != 0x0800 or len(pkt) < off + 20:
+        return
+    ihl = (pkt[off] & 0x0F) * 4
+    if pkt[off + 9] != 6 or len(pkt) < off + ihl + 20:
+        return
+    sip = ".".join(str(x) for x in pkt[off + 12:off + 16])
+    dip = ".".join(str(x) for x in pkt[off + 16:off + 20])
+    if not _ip_public(dip):                     # outbound only
+        return
+    t = off + ihl
+    sport, dport = struct.unpack(">HH", pkt[t:t + 4])
+    seq = int.from_bytes(pkt[t + 4:t + 8], "big")
+    doff = ((pkt[t + 12] >> 4) & 0xF) * 4
+    payload = pkt[t + doff:]
+    if not payload:
+        return
+    key = (dip, dport, sip, sport)
+    c = conns.get(key)
+    if c is None:
+        c = conns[key] = {"buf": bytearray(), "seq": None, "seen": now,
+                          "qgw": None}
+    c["seen"] = now
+    if c["qgw"] is False:
+        return
+    end = seq + len(payload)
+    if c["seq"] is not None:
+        if end <= c["seq"]:
+            return                            # pure retransmit
+        if seq > c["seq"]:
+            c["buf"].clear()                  # lost segment — resync
+        else:
+            payload = payload[c["seq"] - seq:]
+    c["seq"] = end
+    if c["qgw"] is None:                        # not yet identified
+        i = payload.find(_QGW1)
+        if i < 0:
+            c["pend"] = c.get("pend", 0) + len(payload)
+            if c["pend"] > _T7_PENDING_MAX:
+                c["qgw"] = False              # not a cluster link
+            return
+        c["qgw"] = True
+        payload = payload[i:]
+    c["buf"] += payload
+    c["link"] = dport
+    _t7_drain(c, emit)
+
+
+def _t7_sniff(log_path, stop):
+    """Daemon loop: tap outbound packets, emit one JSON line per
+    type-7 result frame to log_path."""
+    try:
+        s = socket.socket(socket.AF_PACKET, socket.SOCK_RAW,
+                          socket.htons(_ETH_P_ALL))
+        s.settimeout(2.0)
+    except (OSError, AttributeError) as e:
+        log(f"t7 sniff unavailable ({e}); wire telemetry off")
+        return
+    try:
+        logf = open(log_path, "ab", buffering=0)
+    except OSError as e:
+        log(f"t7 log open failed: {e}")
+        s.close()
+        return
+    conns = {}
+    last_sweep = time.time()
+
+    def emit(ev):
+        ev["ts"] = utcnow()
+        try:
+            logf.write((json.dumps(ev, separators=(",", ":"))
+                        + "\n").encode())
+        except OSError:
+            pass
+
+    log("t7 wire sniff up")
+    while not stop.is_set():
+        try:
+            pkt = s.recv(65535)
+        except socket.timeout:
+            pkt = None
+        except OSError:
+            break
+        now = time.time()
+        if pkt:
+            try:
+                _t7_packet(pkt, conns, now, emit)
+            except Exception:
+                pass                          # never kill the daemon
+        if now - last_sweep > 300:
+            last_sweep = now
+            for k in [k for k, c in conns.items()
+                      if now - c["seen"] > _T7_CONN_IDLE]:
+                del conns[k]
+    s.close()
+    logf.close()
 
 
 class MinerProc:
@@ -818,6 +1011,11 @@ def cmd_run(_args):
     # TODO(PLAN.md "Updates"): check each pool's .hash URL on
     # package_check_interval (default 1h); on a new release, download +
     # verify and restart the miner onto it at a safe point. Skipped in v1.
+
+    threading.Thread(
+        target=_t7_sniff,
+        args=(os.path.join(LOGS_DIR, "t7.log"), threading.Event()),
+        daemon=True).start()
 
     while True:
         pkg = ensure_package(pool)
